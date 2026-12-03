@@ -1,4 +1,5 @@
 #pragma once
+#include <cctype>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -13,6 +14,28 @@ namespace stoatpp::models {
 // To show an image: call set_image(file_id) where file_id is an Autumn ID
 // obtained via bot.rest().upload_from_url(url).
 // ---------------------------------------------------------------------------
+inline std::string normalize_embed_colour(std::string c) {
+  size_t start = c.find_first_not_of(" \t\r\n");
+  if (start == std::string::npos) return "";
+  size_t end = c.find_last_not_of(" \t\r\n");
+  c = c.substr(start, end - start + 1);
+
+  if (c.size() > 2 && c[0] == '0' && (c[1] == 'x' || c[1] == 'X')) {
+    c = "#" + c.substr(2);
+  }
+  auto is_hex_str = [](const std::string &s) {
+    if (s.size() != 3 && s.size() != 6) return false;
+    for (unsigned char ch : s) {
+      if (!std::isxdigit(ch)) return false;
+    }
+    return true;
+  };
+  if (is_hex_str(c)) {
+    c = "#" + c;
+  }
+  return c;
+}
+
 struct Embed {
   std::optional<std::string> title;
   std::optional<std::string> description;
@@ -65,8 +88,11 @@ struct Embed {
       j["url"] = *url;
     if (icon_url)
       j["icon_url"] = *icon_url;
-    if (colour)
-      j["colour"] = *colour;
+    if (colour) {
+      std::string norm = normalize_embed_colour(*colour);
+      if (!norm.empty())
+        j["colour"] = norm;
+    }
     if (media)
       j["media"] = *media;
     return j;
@@ -200,7 +226,13 @@ inline nlohmann::json MessagePayload::to_json() const {
           }
         }
         if (has_content) {
-          valid_embeds.push_back(emb);
+          nlohmann::json cleaned = emb;
+          if (cleaned.contains("colour") && cleaned["colour"].is_string()) {
+            std::string norm = normalize_embed_colour(cleaned["colour"].get<std::string>());
+            if (norm.empty()) cleaned.erase("colour");
+            else cleaned["colour"] = norm;
+          }
+          valid_embeds.push_back(std::move(cleaned));
         }
       }
     }

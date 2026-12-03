@@ -131,7 +131,11 @@ void cluster::fetch_member(const std::string& server_id,
         try {
             auto res = rest_.get_server_member(server_id, user_id);
             if (res.success()) {
-                if (callback) callback(models::Member::from_json(res.body), true);
+                auto mem = models::Member::from_json(res.body);
+                if (config_.cache_members) {
+                    cache_member(mem);
+                }
+                if (callback) callback(mem, true);
             } else {
                 if (callback) callback(models::Member{}, false);
             }

@@ -714,7 +714,14 @@ rest_client::Response rest_client::delete_role(const std::string& server_id, con
 
 // 4. Channels & Permissions
 rest_client::Response rest_client::get_server_channels(const std::string& server_id) {
-    return get("/servers/" + server_id + "/channels");
+    // Revolt/Stoat does not expose GET /servers/:id/channels; channels are
+    // returned via GET /servers/:id?include_channels=true.
+    auto res = get("/servers/" + server_id + "?include_channels=true");
+    if (res.success() && res.body.is_object() &&
+        res.body.contains("channels") && res.body["channels"].is_array()) {
+        return Response{res.status_code, res.body["channels"]};
+    }
+    return res;
 }
 
 rest_client::Response rest_client::create_channel(const std::string& server_id, const std::string& channel_type, const std::string& name) {

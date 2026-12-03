@@ -39,8 +39,16 @@ struct gateway::impl {
     // Reconnection watchdog
     std::thread watchdog_thread;
     std::atomic<bool> watchdog_running{false};
-    std::chrono::steady_clock::time_point last_connected_time;
+    std::atomic<int64_t> last_state_change_ms{0};
+    std::atomic<int64_t> last_rx_ms{0};
+    std::atomic<int> auth_retry_count{0};
+    std::condition_variable watchdog_cv;
     std::mutex watchdog_mutex;
+
+    static int64_t steady_now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 };
 
 
@@ -174,9 +182,12 @@ void gateway::connect() {
     }
     
     utils::logger::log(LogLevel::INFO, "Connecting to Gateway: " + url, config_);
+    int64_t now_ms = impl::steady_now_ms();
+    pimpl_->last_state_change_ms = now_ms;
+    pimpl_->last_rx_ms = now_ms;
+    pimpl_->auth_retry_count = 0;
     pimpl_->ws.setUrl(url);
     pimpl_->ws.start();
-    pimpl_->last_connected_time = std::chrono::steady_clock::now();
     start_watchdog();
 }
 
@@ -266,6 +277,7 @@ void gateway::leave_voice_channel(const std::string& channel_id) {
 }
 
 void gateway::on_message_received(const std::string& raw) {
+    pimpl_->last_rx_ms = impl::steady_now_ms();
     utils::logger::log(LogLevel::TRACE, "WS Recv: " + raw, config_);
     {
         std::lock_guard<std::mutex> lock(pimpl_->queue_mutex);
@@ -276,7 +288,10 @@ void gateway::on_message_received(const std::string& raw) {
 
 void gateway::on_connected() {
     utils::logger::log(LogLevel::INFO, "WebSocket connection established.", config_);
-    pimpl_->last_connected_time = std::chrono::steady_clock::now();
+    int64_t now_ms = impl::steady_now_ms();
+    pimpl_->last_state_change_ms = now_ms;
+    pimpl_->last_rx_ms = now_ms;
+    pimpl_->auth_retry_count = 0;
     if (!config_.ws_auth_in_url) {
         authenticate(token_);
     } else {
@@ -288,6 +303,8 @@ void gateway::on_connected() {
 void gateway::on_disconnected() {
     utils::logger::log(LogLevel::INFO, "WebSocket connection closed.", config_);
     pimpl_->authenticated = false;
+    pimpl_->auth_retry_count = 0;
+    pimpl_->last_state_change_ms = impl::steady_now_ms();
     
     if (pimpl_->ping_thread_running) {
         pimpl_->ping_thread_running = false;
@@ -342,40 +359,76 @@ void gateway::start_watchdog() {
     pimpl_->watchdog_running = true;
     pimpl_->watchdog_thread = std::thread([this]() {
         utils::logger::log(LogLevel::DEBUG, "Gateway watchdog started.", config_);
+
+        auto force_reconnect = [this](const std::string& reason) {
+            utils::logger::log(LogLevel::WARNING,
+                "Gateway watchdog: " + reason + ", forcing WebSocket reconnect...", config_);
+            pimpl_->authenticated = false;
+            pimpl_->auth_retry_count = 0;
+            int64_t now_ms = impl::steady_now_ms();
+            pimpl_->last_state_change_ms = now_ms;
+            pimpl_->last_rx_ms = now_ms;
+            try {
+                pimpl_->ws.stop();
+                {
+                    std::unique_lock<std::mutex> lock(pimpl_->watchdog_mutex);
+                    pimpl_->watchdog_cv.wait_for(lock, std::chrono::milliseconds(1000), [this]() {
+                        return !pimpl_->watchdog_running;
+                    });
+                }
+                if (!pimpl_->watchdog_running) return;
+                now_ms = impl::steady_now_ms();
+                pimpl_->last_state_change_ms = now_ms;
+                pimpl_->last_rx_ms = now_ms;
+                pimpl_->ws.start();
+            } catch (const std::exception& e) {
+                utils::logger::log(LogLevel::ERROR,
+                    "Gateway watchdog reconnection failed: " + std::string(e.what()), config_);
+            }
+        };
+
+        const int64_t ping_sec = std::max<int64_t>(1, config_.ws_ping_interval_ms / 1000);
+        const int64_t stale_rx_threshold_sec = std::max<int64_t>(45, ping_sec * 3 + 15);
         
         while (pimpl_->watchdog_running) {
-            std::this_thread::sleep_for(std::chrono::seconds(15));
+            {
+                std::unique_lock<std::mutex> lock(pimpl_->watchdog_mutex);
+                if (pimpl_->watchdog_cv.wait_for(lock, std::chrono::seconds(5), [this]() {
+                    return !pimpl_->watchdog_running;
+                })) {
+                    break;
+                }
+            }
             if (!pimpl_->watchdog_running) break;
-            
+
+            int64_t now_ms = impl::steady_now_ms();
+            int64_t state_elapsed_sec = (now_ms - pimpl_->last_state_change_ms.load()) / 1000;
+            int64_t rx_elapsed_sec = (now_ms - pimpl_->last_rx_ms.load()) / 1000;
+
             if (!is_connected()) {
-                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - pimpl_->last_connected_time).count();
-                
-                if (elapsed > 20) {
-                    utils::logger::log(LogLevel::WARNING,
-                        "Gateway watchdog: not connected for " + std::to_string(elapsed) +
-                        "s, attempting reconnection...", config_);
-                    
-                    try {
-                        pimpl_->ws.stop();
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-                        pimpl_->ws.start();
-                        pimpl_->last_connected_time = std::chrono::steady_clock::now();
-                    } catch (const std::exception& e) {
-                        utils::logger::log(LogLevel::ERROR,
-                            "Gateway watchdog reconnection failed: " + std::string(e.what()), config_);
-                    }
+                // Give ixWebSocket's built-in reconnect 25s before intervening
+                if (state_elapsed_sec >= 25) {
+                    force_reconnect("not connected for " + std::to_string(state_elapsed_sec) + "s");
                 }
             } else if (!pimpl_->authenticated) {
-                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - pimpl_->last_connected_time).count();
-                
-                if (elapsed > 15) {
-                    utils::logger::log(LogLevel::WARNING,
-                        "Gateway watchdog: connected but not authenticated for " +
-                        std::to_string(elapsed) + "s, re-sending Authenticate...", config_);
-                    authenticate(token_);
-                    pimpl_->last_connected_time = std::chrono::steady_clock::now();
+                if (state_elapsed_sec >= 15) {
+                    if (pimpl_->auth_retry_count.load() == 0) {
+                        utils::logger::log(LogLevel::WARNING,
+                            "Gateway watchdog: connected but not authenticated for " +
+                            std::to_string(state_elapsed_sec) + "s, re-sending Authenticate...", config_);
+                        pimpl_->auth_retry_count = 1;
+                        pimpl_->last_state_change_ms = now_ms;
+                        authenticate(token_);
+                    } else {
+                        force_reconnect("connected but failed to authenticate after retry (" +
+                            std::to_string(state_elapsed_sec) + "s)");
+                    }
+                }
+            } else {
+                // Connected & authenticated: verify gateway is actually responding (Pong / events)
+                if (rx_elapsed_sec >= stale_rx_threshold_sec) {
+                    force_reconnect("no gateway traffic/Pong received for " +
+                        std::to_string(rx_elapsed_sec) + "s (zombie connection)");
                 }
             }
         }
@@ -386,6 +439,7 @@ void gateway::start_watchdog() {
 void gateway::stop_watchdog() {
     if (!pimpl_->watchdog_running) return;
     pimpl_->watchdog_running = false;
+    pimpl_->watchdog_cv.notify_all();
     if (pimpl_->watchdog_thread.joinable()) {
         if (std::this_thread::get_id() == pimpl_->watchdog_thread.get_id()) {
             pimpl_->watchdog_thread.detach();
@@ -414,6 +468,8 @@ void gateway::handle_event(const nlohmann::json& j) {
     if (type == "Authenticated") {
         utils::logger::log(LogLevel::INFO, "Handshake completed. Authenticated successfully.", config_);
         pimpl_->authenticated = true;
+        pimpl_->auth_retry_count = 0;
+        pimpl_->last_state_change_ms = impl::steady_now_ms();
 
         // Send an immediate ping to prevent server-side idle timeout
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

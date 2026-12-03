@@ -102,7 +102,7 @@ void cluster::edit_message(const std::string& channel_id,
                 if (callback) callback(models::Message::from_json(res.body), true);
             } else {
                 utils::logger::log(LogLevel::ERROR,
-                    "Failed to edit message: " + res.error_message(), config_);
+                    "Failed to edit message " + message_id + " in channel " + channel_id + ": " + res.error_message() + " | body: " + res.body.dump(), config_);
                 if (callback) callback(models::Message{}, false);
             }
         } catch (const std::exception& e) {
@@ -135,7 +135,13 @@ void cluster::edit_message(const std::string& channel_id,
                             }
                         }
                         if (has_content) {
-                            valid_embeds.push_back(emb);
+                            nlohmann::json cleaned = emb;
+                            if (cleaned.contains("colour") && cleaned["colour"].is_string()) {
+                                std::string norm = models::normalize_embed_colour(cleaned["colour"].get<std::string>());
+                                if (norm.empty()) cleaned.erase("colour");
+                                else cleaned["colour"] = norm;
+                            }
+                            valid_embeds.push_back(std::move(cleaned));
                         }
                     }
                 }
@@ -151,7 +157,7 @@ void cluster::edit_message(const std::string& channel_id,
                 if (callback) callback(models::Message::from_json(res.body), true);
             } else {
                 utils::logger::log(LogLevel::ERROR,
-                    "Failed to edit message: " + res.error_message(), config_);
+                    "Failed to edit message " + message_id + " in channel " + channel_id + ": " + res.error_message() + " | body: " + res.body.dump(), config_);
                 if (callback) callback(models::Message{}, false);
             }
         } catch (const std::exception& e) {
